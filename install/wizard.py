@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import base64
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -230,6 +231,104 @@ def system_state(kind, ident):
     if row.get("live") and bridge_ready():
         return "live"
     return "pending"
+
+
+# --- A folder an earlier company setup made ---
+# Its Roofr skill reads through a key of its own. That stays the one way to Roofr, unless there is a
+# data bridge. Its CLAUDE.md section is replaced only when it is word for word what that setup wrote.
+OWN_ROOFR_SKILL, OWN_ROOFR_KEY = "roofr-api", "ROOFR_EXTERNAL_TOKEN"
+OWN_ROOFR_SECTION = re.compile(r"^## Part 3: [^\n]* Data \(Roofr\)\n(.*?)^---[ \t]*\n", re.S | re.M)
+OWN_ROOFR_HASH = "d598f4ef2401b2f59354534c7dd124f4dc0ac50721b3683443732f2cd1f60252"
+
+
+def own_roofr(workspace):
+    """Whether this folder already reads Roofr with the earlier setup's skill and key."""
+    return bool(workspace) and (Path(workspace) / ".claude" / "skills" / OWN_ROOFR_SKILL / "SKILL.md").is_file() \
+        and env_has_value(workspace, OWN_ROOFR_KEY)
+
+
+def state_in(kind, ident, workspace):
+    """system_state, for a folder that may already read Roofr with a key of its own ("own")."""
+    state = system_state(kind, ident)
+    return "own" if state == "pending" and kind == "crm" and ident == "roofr" and own_roofr(workspace) else state
+
+
+def set_aside_own_roofr(workspace):
+    """With a data bridge, the earlier skill would compete with crm-roofr: move it where nothing loads it."""
+    for where in (".claude", ".agents"):
+        skill = workspace / where / "skills" / OWN_ROOFR_SKILL
+        if not skill.is_dir():
+            continue
+        kept = workspace / "reports" / "earlier-setup" / (OWN_ROOFR_SKILL + where.replace(".", "-"))
+        while kept.exists():
+            kept = kept.with_name(kept.name + "-again")
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(skill), str(kept))
+
+
+def replace_own_section(a, workspace, log):
+    """Swap the earlier setup's own Roofr section for the one updates can refresh. An edited one stays."""
+    claude = workspace / "CLAUDE.md"
+    current = claude.read_text(encoding="utf-8")
+    match = OWN_ROOFR_SECTION.search(current)
+    if not match:
+        return
+    if hashlib.sha256(" ".join(match.group(1).split()).encode("utf-8")).hexdigest() != OWN_ROOFR_HASH:
+        log.append("The Roofr part of CLAUDE.md was changed by hand, so it was left as it is.")
+        return
+    kept = workspace / "reports" / "earlier-setup" / "CLAUDE.md"
+    if not kept.exists():
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text(current, encoding="utf-8")
+    section = systems_section(a, workspace).rstrip("\n")
+    atomic_write(claude, current[:match.start()] + section + "\n\n---\n" + current[match.end():])
+
+
+# Folders macOS asks permission for, or that never hold an assistant.
+NOT_ASSISTANTS = {"applications", "desktop", "documents", "downloads", "library", "movies", "music", "pictures", "public"}
+
+
+def folder_for(name):
+    folder = slug(name)
+    return folder + "-assistant" if re.fullmatch(r"con|prn|aux|nul|com\d|lpt\d", folder) else folder
+
+
+def existing_assistants():
+    """Assistants already set up on this computer, so the page can offer to update one."""
+    found = []
+    try:
+        folders = sorted(Path.home().iterdir())
+    except OSError:
+        return found
+    for folder in folders:
+        try:
+            if (folder.name.startswith(".") or folder.name.lower() in NOT_ASSISTANTS or folder.is_symlink()
+                    or not (folder / ".assistant-name").is_file() or not (folder / "CLAUDE.md").is_file()):
+                continue
+            name = (folder / ".assistant-name").read_text(encoding="utf-8", errors="ignore").strip()
+            if not name or folder_for(name) != folder.name:
+                continue
+            setup = restored_answers(folder, name)
+            if not (folder / ".assistant-setup.json").is_file():  # an earlier setup saved no answers
+                start = folder / "START-HERE.md"
+                words = start.read_text(encoding="utf-8", errors="ignore") if start.is_file() else ""
+                setup["main"] = "codex" if "`$start`" in words else "claude"
+                profile = (folder / "CLAUDE.md").read_text(encoding="utf-8", errors="ignore")
+                for key, pattern in (("user", r"^\*\*Name:\*\* (.{1,40})$"),
+                                     ("role", r"^\*\*Role:\*\* (.{1,60}?) at .+$"),
+                                     ("company", r"^\*\*Role:\*\* .{1,60}? at (.{1,60})$"),
+                                     ("crm_name", r"^\*\*Name in Roofr:\*\* (.{1,60}?)\. Jobs owned")):
+                    match = re.search(pattern, profile, re.M)
+                    if match:
+                        setup.setdefault(key, match.group(1).strip())
+                if own_roofr(folder):
+                    setup.setdefault("crm", "roofr")
+                    setup.setdefault("industry", "roofing")
+            found.append({"name": name, "ownRoofr": own_roofr(folder),
+                          "setup": {k: v for k, v in setup.items() if isinstance(v, (str, bool, list))}})
+        except (OSError, ValueError):
+            continue
+    return found
 
 
 # --- How to connect each system, from its maker's own docs (integrations/systems.json) ---
@@ -628,8 +727,17 @@ def systems_section(a, workspace=None):
         if row is None:
             continue
         label = system_label(a, kind) or row["label"]
-        state = system_state(kind, row["id"])
+        state = state_in(kind, row["id"], workspace)
         lines += [f"### {KIND_WORD[kind]}: {label}", ""]
+        if state == "own":
+            lines += [f"Connected, read-only. Use the `{OWN_ROOFR_SKILL}` skill (`.claude/skills/{OWN_ROOFR_SKILL}/SKILL.md`)",
+                      f"for any question it covers, with no browser. The key is `{OWN_ROOFR_KEY}` in `.env`.",
+                      "Never print the key, log it or put it in a reply. For counts and totals call `/summary` first."]
+            if a.get("crm_name"):
+                lines += ["", f"**{a['user']}'s name in {label}:** {a['crm_name']}. Jobs owned by this name are",
+                          f"\"my jobs\": use it as the `owner` filter when {a['user']} asks about their own work."]
+            lines.append("")
+            continue
         if state == "live":
             skill = LIVE_SKILL[(kind, row["id"])]
             lines += [f"Connected, read-only. Use the `{skill}` skill (`.claude/skills/{skill}/SKILL.md`)",
@@ -1709,7 +1817,7 @@ def write_systems(a, workspace, log, before=None):
     env, live = {}, set()
     for kind in ("crm", "phone"):
         row = integration(kind, a.get(kind, ""))
-        state = system_state(kind, row["id"]) if row else "none"
+        state = state_in(kind, row["id"], workspace) if row else "none"
         # A live skill this person no longer uses would keep the assistant reading that system.
         for (other_kind, ident), skill in LIVE_SKILL.items():
             if other_kind == kind and not (state == "live" and ident == row["id"]):
@@ -1739,6 +1847,8 @@ def write_systems(a, workspace, log, before=None):
                 (guide_dirs[0] / "SKILL.md").write_text(roofr_tab_guide(a, backup=True), encoding="utf-8")
             env.update(TM_BRIDGE_URL=BRIDGE_URL, TM_BRIDGE_TOKEN=INSTALLER_TOKEN)
             log.append(f"{label} connected: {a['assistant']} can look things up in it now.")
+        elif state == "own":
+            log.append(f"{label}: kept the connection this folder already had.")
         elif state == "pending":
             if a["keys"].get(kind):
                 env[env_key(kind, row["id"])] = a["keys"][kind]
@@ -1760,6 +1870,11 @@ def write_systems(a, workspace, log, before=None):
             head, rest = current.split(SYSTEMS_START, 1)
             tail = rest.split(SYSTEMS_END, 1)[1]
             atomic_write(claude, head + systems_section(a, workspace).rstrip("\n") + tail)
+        elif a.get("crm") == "roofr" and (own_roofr(workspace) or "crm" in live):
+            replace_own_section(a, workspace, log)
+        # The earlier skill goes only once nothing points at it: with a bridge it would compete.
+        if "crm" in live and a.get("crm") == "roofr" and OWN_ROOFR_SKILL not in claude.read_text(encoding="utf-8"):
+            set_aside_own_roofr(workspace)
 
 
 def company_settings(a):
@@ -1771,13 +1886,13 @@ def company_settings(a):
     }
 
 
-def systems_summary(a):
+def systems_summary(a, workspace=None):
     rows = []
     for kind in ("crm", "phone"):
         row = integration(kind, a.get(kind, ""))
         if row and not row.get("nokey"):
             rows.append({"kind": KIND_WORD[kind], "label": system_label(a, kind) or row["label"],
-                         "state": system_state(kind, row["id"])})
+                         "state": {"own": "live"}.get(state_in(kind, row["id"], workspace), system_state(kind, row["id"]))})
     return rows
 
 
@@ -1796,10 +1911,7 @@ def configure(a):
     clean_business(a, log)
 
     # The folder is always ~/<name>: a path from outside would end up inside the shortcut script.
-    folder_name = slug(name)
-    if re.fullmatch(r"con|prn|aux|nul|com\d|lpt\d", folder_name):
-        folder_name += "-assistant"
-    workspace = Path.home() / folder_name
+    workspace = Path.home() / folder_for(name)
     if workspace.exists() and any(workspace.iterdir()) and not (workspace / ".assistant-name").exists():
         raise ValueError(f"You already have a folder called {workspace.name}. Pick a different name.")
     existed = (workspace / "CLAUDE.md").exists()
@@ -1916,7 +2028,7 @@ def configure(a):
     return {"ok": True, "log": log, "folder": str(workspace), "assistant": name, "main": main,
             "tools": tools,
             "user": a["user"] if a["user"] != "the owner of this computer" else "",
-            "try": tries(a)[:3], "systems": systems_summary(a)}
+            "try": tries(a)[:3], "systems": systems_summary(a, workspace)}
 
 
 def keep_added_assistants(a, workspace):
@@ -5511,6 +5623,7 @@ class Handler(BaseHTTPRequestHandler):
                 "integrations": INTEGRATIONS, "chromePages": CHROME_PAGES,
                 "system": "mac" if IS_MAC else "windows" if IS_WINDOWS else "other",
                 "user": os.environ.get("ASSISTANT_USER_NAME", ""),
+                "existing": existing_assistants(),
                 "contact": CONTACT,
                 "main": default_main(),
                 "appleToolsNeeded": IS_MAC and not _has_git(),

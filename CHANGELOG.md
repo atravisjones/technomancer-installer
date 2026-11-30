@@ -1,5 +1,9 @@
 # What's new
 
+## 1.2.7 - 2026-11-30
+
+- Setup finds an assistant already on this computer and updates it in place, keeping its notes, its keys and the Roofr connection it had
+
 ## 1.2.6 - 2026-11-25
 
 - Roofr reads through the business's data bridge when it has one, with the person's own Roofr tab as the backup; no bridge means the tab, as before

@@ -77,6 +77,10 @@ jobs:
           python3 install/wizard.py --answers install/test-answers-grokbot.json || python install/wizard.py --answers install/test-answers-grokbot.json
           python3 install/check-install.py grokbot || python install/check-install.py grokbot
 
+      - name: Setup over a folder an earlier company setup made
+        shell: bash
+        run: python3 install/test-earlier.py || python install/test-earlier.py
+
       - name: The setup page can install the Claude app by itself (Mac)
         if: runner.os == 'macOS'
         run: |

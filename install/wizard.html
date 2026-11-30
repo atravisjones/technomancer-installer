@@ -585,6 +585,10 @@
           <div class="chips" id="name-chips" role="group" aria-labelledby="name-label"></div>
           <select id="name" hidden></select>
           <input type="text" id="custom" placeholder="Type a name" maxlength="30" hidden aria-label="Custom name" style="margin-top:10px">
+          <div id="have-box" hidden>
+            <p class="hint">Already on this computer. Pick one to update it: it keeps its notes, its keys and its instructions. Or pick a new name above to make a separate one.</p>
+            <div class="chips" id="have-list" role="group" aria-label="Assistants already on this computer"></div>
+          </div>
         </section>
         <section class="pick">
           <h2 id="color-label"><b>2</b>Pick its color</h2>
@@ -1416,12 +1420,15 @@ $('ready-go').onclick = async () => {
   }
 }
 
+// An assistant already on this computer whose folder this name would use.
+const sameFolder = name => (options.existing || []).find(e => slug(e.name) === slug(name))
 function refresh() {
-  const name = chosenName()
+  const name = chosenName(), have = sameFolder(name)
   for (const el of document.querySelectorAll('.the-name')) el.textContent = name
   $('custom').hidden = $('name').value !== '__custom'
   $('title-name').textContent = name
-  $('go').textContent = `Set up ${name}`
+  $('go').textContent = `${have ? 'Update' : 'Set up'} ${name}`
+  for (const chip of $('have-list').children) chip.setAttribute('aria-pressed', String(Boolean(have) && chip.dataset.value === have.name))
   $('folder').textContent = options.home + options.sep + slug(name)
   document.documentElement.style.setProperty('--accent', options.colors[color])
   document.documentElement.style.setProperty('--h', hueOf(options.colors[color]))
@@ -1546,7 +1553,12 @@ async function load() {
   for (const [value, text] of [...options.names.map(n => [n, n]), ['__custom', 'Something else…']]) {
     const chip = Object.assign(document.createElement('button'), { type: 'button', className: 'chip', textContent: text })
     chip.dataset.value = value
-    chip.onclick = () => { $('name').value = value; refresh(); if (value === '__custom') $('custom').focus() }
+    chip.onclick = () => {
+      $('name').value = value
+      refresh()
+      syncExisting()
+      if (value === '__custom') $('custom').focus()
+    }
     $('name-chips').append(chip)
   }
   for (const style of options.styles) {
@@ -1557,8 +1569,69 @@ async function load() {
     card.onclick = () => { $('style').value = style; refresh() }
     $('style-cards').append(card)
   }
-  $('name').onchange = () => { refresh(); if ($('name').value === '__custom') $('custom').focus() }
-  $('custom').oninput = refresh
+  $('name').onchange = () => { refresh(); syncExisting(); if ($('name').value === '__custom') $('custom').focus() }
+  let typing  // a pause, so typing "Adam" does not load "Ada" on the way
+  $('custom').oninput = () => { refresh(); clearTimeout(typing); typing = setTimeout(syncExisting, 700) }
+  $('custom').onchange = () => { clearTimeout(typing); syncExisting() }
+  for (const e of options.existing || []) {
+    const chip = Object.assign(document.createElement('button'), { type: 'button', className: 'chip', textContent: `Update ${e.name}` })
+    chip.dataset.value = e.name
+    chip.onclick = () => useExisting(e)
+    $('have-list').append(chip)
+  }
+  $('have-box').hidden = !(options.existing || []).length
+  refresh()
+  if ((options.existing || []).length === 1) useExisting(options.existing[0], true)
+}
+
+// Fill the pages with what an assistant already here was set up with. What the pages held before
+// is kept, so another name gets that back and never another assistant's systems or details.
+const FORM = ['user', 'role', 'company', 'business', 'industry', 'crm', 'phone', 'crm-name', 'style', 'mode']
+let filledFrom = null, formBefore = null
+const readForm = () => ({ color, remote: $('remote').checked, tint: $('tint').checked,
+  values: FORM.map(id => [id, $(id).value]) })
+function writeForm(f) {
+  color = f.color
+  $('remote').checked = f.remote
+  $('tint').checked = f.tint
+  for (const [id, value] of f.values) $(id).value = value
+}
+// The name now says whose folder this is: load that one, or put the pages back.
+function syncExisting() {
+  const have = sameFolder(chosenName())
+  if (have && filledFrom !== have) useExisting(have)
+  else if (!have && filledFrom) {
+    writeForm(formBefore)
+    filledFrom = formBefore = null
+    refresh()
+  }
+}
+// `tools` also picks the main assistant and its helpers: only as the page opens, before anyone chose.
+function useExisting(e, tools) {
+  const was = e.setup || {}
+  if (filledFrom) writeForm(formBefore)
+  else formBefore = readForm()
+  filledFrom = e
+  if (slug(chosenName()) === slug(e.name)) { /* already named, maybe still being typed: leave it */ }
+  else if (options.names.includes(e.name)) $('name').value = e.name
+  else { $('name').value = '__custom'; $('custom').value = e.name }
+  if (typeof was.remote === 'boolean') $('remote').checked = was.remote
+  if (typeof was.colors === 'boolean') $('tint').checked = was.colors
+  if (was.color && options.colors[was.color]) color = was.color
+  if (options.styles.includes(was.style)) $('style').value = was.style
+  if ((options.modes || {})[was.mode]) $('mode').value = was.mode
+  for (const id of ['user', 'role', 'company', 'business']) if (was[id]) $(id).value = was[id]
+  if (was.crm_name) $('crm-name').value = was.crm_name
+  if (!was.business && (options.industries || {})[was.industry] && was.industry !== 'other') $('business').value = options.industries[was.industry]
+  $('industry').value = was.industry || tradeOf($('business').value)
+  for (const kind of ['crm', 'phone']) {
+    const row = findSystem(kind, was[kind])
+    if (row) $(kind).value = row.named ? (was[`${kind}_other`] || '') : row.label
+  }
+  const main = tools && [...document.querySelectorAll('#main-list input')].find(box => box.value === was.main)
+  if (main) main.checked = true
+  if (tools && Array.isArray(was.tools)) for (const box of document.querySelectorAll('#tool-list input')) box.checked = was.tools.includes(box.value)
+  refreshTools()
   refresh()
 }
 
@@ -1592,6 +1665,7 @@ function afterSetup() {
   }
 }
 $('go').onclick = async () => {
+  syncExisting()
   $('error').hidden = true
   $('go').disabled = true
   $('go').textContent = 'Setting up…'
@@ -1743,7 +1817,8 @@ function refreshSystems() {
   for (const kind of ['crm', 'phone']) {
     const { row, name } = systemOf(kind), card = $(`${kind}-card`)
     const label = row ? (row.named ? name : row.label) : ''
-    const state = !row ? '' : row.nokey ? 'none' : (row.live && options.bridge) ? 'live' : 'pending'
+    const state = !row ? '' : row.nokey ? 'none' : (row.live && options.bridge)
+      || (kind === 'crm' && row.id === 'roofr' && (sameFolder(chosenName()) || {}).ownRoofr) ? 'live' : 'pending'
     card.hidden = !row
     if (row) {
       const [badge, title, words] = state === 'live'
